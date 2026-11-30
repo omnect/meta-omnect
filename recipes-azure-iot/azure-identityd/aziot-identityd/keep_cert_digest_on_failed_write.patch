@@ -1,6 +1,3 @@
-From 411b71c9b7949f9573743c15f29325f708075612 Mon Sep 17 00:00:00 2001
-From: Marcel Lilienthal <134974+mlilien@users.noreply.github.com>
-Date: Mon, 30 Nov 2026 10:06:16 +0100
 Subject: [PATCH] cert-renewal: keep the old cert digest when writing the
  renewed cert fails
 
@@ -18,7 +15,6 @@ Restore digest, next renewal and retry period when write_credentials
 fails, so the retry renews the stored cert again.
 
 Upstream-Status: Pending
-Signed-off-by: Marcel Lilienthal <134974+mlilien@users.noreply.github.com>
 ---
  cert/cert-renewal/src/cert_interface.rs | 15 ++++
  cert/cert-renewal/src/engine.rs         | 94 ++++++++++++++++++++++++-
