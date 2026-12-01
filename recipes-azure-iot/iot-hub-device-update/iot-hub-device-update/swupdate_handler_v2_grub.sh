@@ -215,7 +215,7 @@ print_help() {
     echo "==========================="
     echo ""
     echo "--work-folder             A work-folder (or sandbox folder)."
-    echo "--swu-file, --image-file  An image file (.swu) file to install."
+    echo "--swu-file, --image-file  An image file (.swu) file to install. Needed by install and apply."
     echo "--output-file             An output file."
     echo "--log-file                A log file."
     echo "--swupdate-log-file       A file contains output from swupdate tool."
@@ -757,25 +757,6 @@ InstallUpdate() {
                 swupdate -v -i "${image_file}" -k "${public_key_file}" -e ${selection} &>> "${swupdate_log_file}" && \
                     swupdate -v -i "${image_file}" -k "${public_key_file}" -e stable,kernelargs &>> "${swupdate_log_file}"
                 ret_val=$?
-                if [ ${ret_val} -eq 0 ]; then
-                    # workaround for update from image without set bootloader version
-                    [ -f /boot/EFI/BOOT/omnect_bootloader_version ] || echo > /boot/EFI/BOOT/omnect_bootloader_version
-                    rm -f /tmp/omnect-bootloader-update-not-necessary
-                    swupdate -v -i "${image_file}" -k "${public_key_file}" -e stable,bootloader &>> "${swupdate_log_file}"
-                    ret_val=$?
-                    if [ ${ret_val} -ne 0 ] && [ -f "/tmp/omnect-bootloader-update-not-necessary" ]; then
-                        ret_val=0
-                        rm /tmp/omnect-bootloader-update-not-necessary
-                    elif [ ${ret_val} -ne 0 ]; then
-                        # the sw-description hook sets the marker before the bootloader is written, so
-                        # without this a failed write would make CancelUpdate() switch to the new rootfs
-                        rm -f /tmp/omnect-bootloader-update
-                    elif [ ! -f "/tmp/omnect-bootloader-update-not-necessary" ]; then
-                        # the bootloader was written: make apply and cancel switch without validation even if
-                        # the hook did not create the marker
-                        touch /tmp/omnect-bootloader-update
-                    fi
-                fi
             fi
 
             if [[ $ret_val -eq 0 ]]; then
@@ -829,10 +810,25 @@ ApplyUpdate() {
 
     echo "Applying." >> "${log_file}"
 
-    if [ -f "/tmp/omnect-bootloader-update" ]; then
+    # with the marker the bootloader was already written in this boot: only the switch is left
+    if [ ! -f "/tmp/omnect-bootloader-update" ]; then
+        if [[ -f "${image_file}" ]]; then
+            InstallBootloader
+            ret_val=$?
+            [[ $ret_val -eq 0 ]] || resultDetails="Failed to update the bootloader."
+        else
+            ret_val=1
+            resultDetails="Image file \"${image_file}\" was not found: apply needs --swu-file."
+        fi
+    fi
+
+    if [[ $ret_val -ne 0 ]]; then
+        log_error "$resultDetails"
+    elif [ -f "/tmp/omnect-bootloader-update" ]; then
         # the bootloader cannot be rolled back, so the update is not validated: switch directly
         SwitchToUpdatePart
         ret_val=$?
+        [[ $ret_val -eq 0 ]] || resultDetails="Cannot set update partition."
         echo "use omnect_os_bootpart environment" >> "${log_file}"
     else
         # bootargs handling
@@ -861,6 +857,7 @@ ApplyUpdate() {
             ret_val=$?
             echo "use omnect_validate_update_part environment" >> "${log_file}"
         fi
+        [[ $ret_val -eq 0 ]] || resultDetails="Cannot set update partition."
     fi
 
     if [[ $ret_val -eq 0 ]]; then
@@ -883,7 +880,6 @@ ApplyUpdate() {
     else
         resultCode=0
         make_swupdate_handler_erc "$ret_val" extendedResultCode
-        resultDetails="Cannot set update partition."
         log_error "$resultDetails"
     fi
 
@@ -898,6 +894,34 @@ ApplyUpdate() {
     result "$aduc_result"
 
     $ret $ret_val
+}
+
+#
+# Writes the bootloader of the image if its version differs from the installed one. The sw-description
+# hook creates /tmp/omnect-bootloader-update if an update is needed, else
+# /tmp/omnect-bootloader-update-not-necessary; swupdate then fails because there is nothing to install.
+#
+InstallBootloader() {
+    local rc
+
+    [[ -n "${public_key_file}" ]] || return 255
+    # workaround for update from image without set bootloader version
+    [ -f /boot/EFI/BOOT/omnect_bootloader_version ] || echo > /boot/EFI/BOOT/omnect_bootloader_version
+    rm -f /tmp/omnect-bootloader-update-not-necessary
+    swupdate -v -i "${image_file}" -k "${public_key_file}" -e stable,bootloader &>> "${swupdate_log_file}"
+    rc=$?
+    if [ ${rc} -ne 0 ] && [ -f "/tmp/omnect-bootloader-update-not-necessary" ]; then
+        rm /tmp/omnect-bootloader-update-not-necessary
+        return 0
+    elif [ ${rc} -ne 0 ]; then
+        # the hook creates the marker before the bootloader is written, so without this a failed write
+        # would make CancelUpdate() switch to the new rootfs
+        rm -f /tmp/omnect-bootloader-update
+    elif [ ! -f "/tmp/omnect-bootloader-update-not-necessary" ]; then
+        # the bootloader was written: switch without validation even if the hook did not create the marker
+        touch /tmp/omnect-bootloader-update
+    fi
+    return ${rc}
 }
 
 #
@@ -970,8 +994,8 @@ CancelUpdate() {
     ret_val=
 
     if [[ -f "/tmp/omnect-bootloader-update" ]]; then
-        # rootfs and kernelargs are already installed, so complete the update instead of leaving the
-        # new bootloader with the current rootfs. ApplyUpdate() may have done some or all of it already.
+        # ApplyUpdate() wrote the bootloader, but the switch may have failed: complete the update instead
+        # of leaving the new bootloader with the current rootfs
         log_info "bootloader was updated: cancel not possible, switching to the new rootfs"
         echo "Complete update." >> "${log_file}"
         SwitchToUpdatePart
