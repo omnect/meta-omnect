@@ -1,46 +1,50 @@
-Subject: [PATCH] cert-renewal: keep the old cert digest when writing the
+Subject: [PATCH] cert-renewal: keep the stored cert's digest when writing the
  renewed cert fails
 
 renew_cert sets the credential digest to the renewed cert before
-write_credentials runs. If write_credentials fails, the old cert stays in
-storage, but the credential holds the digest of the new one. The retry
-then finds a "changed" cert, fails with a fatal error and drops the cert
-from auto-renewal. The cert expires without another renewal attempt.
+write_credentials runs. If write_credentials fails before it stored the
+new cert, the old cert stays in storage, but the credential holds the
+digest of the new one. The retry then finds a "changed" cert, fails with
+a fatal error and drops the cert from auto-renewal. The cert expires
+without another renewal attempt.
 
 In aziot-identityd, write_credentials reprovisions the device. One hub or
-DPS error during that is enough to stop the identity cert renewal for
-good.
+DPS error during that stops the identity cert renewal until identityd
+restarts.
 
-Restore digest, next renewal and retry period when write_credentials
-fails, so the retry renews the stored cert again.
+When write_credentials fails, read the stored cert again. If it is still
+the old cert, restore its digest and retry period, so the retry renews
+it. If the new cert was stored before the error, keep the new digest.
 
 Upstream-Status: Pending
 ---
- cert/cert-renewal/src/cert_interface.rs | 15 ++++
- cert/cert-renewal/src/engine.rs         | 94 ++++++++++++++++++++++++-
- 2 files changed, 107 insertions(+), 2 deletions(-)
+ cert/cert-renewal/src/cert_interface.rs |  32 +++++
+ cert/cert-renewal/src/engine.rs         | 165 +++++++++++++++++++++++-
+ 2 files changed, 195 insertions(+), 2 deletions(-)
 
 diff --git a/cert/cert-renewal/src/cert_interface.rs b/cert/cert-renewal/src/cert_interface.rs
-index 535634f..7d4e6df 100644
+index 535634f..855ef99 100644
 --- a/cert/cert-renewal/src/cert_interface.rs
 +++ b/cert/cert-renewal/src/cert_interface.rs
-@@ -56,6 +56,7 @@ pub(crate) struct TestInterface {
+@@ -56,6 +56,8 @@ pub(crate) struct TestInterface {
      pub keys: std::collections::BTreeMap<String, openssl::pkey::PKey<openssl::pkey::Private>>,
      pub certs: std::collections::BTreeMap<String, Vec<openssl::x509::X509>>,
      pub renew_err: Option<crate::Error>,
 +    pub write_err: Option<crate::Error>,
++    pub write_err_after_store: bool,
  }
  
  #[cfg(test)]
-@@ -71,6 +72,7 @@ pub(crate) mod test_interface {
+@@ -71,6 +73,8 @@ pub(crate) mod test_interface {
              keys: std::collections::BTreeMap::default(),
              certs: std::collections::BTreeMap::default(),
              renew_err: None,
 +            write_err: None,
++            write_err_after_store: false,
          };
  
          let interface = tokio::sync::Mutex::new(interface);
-@@ -117,6 +119,15 @@ pub(crate) mod test_interface {
+@@ -117,6 +121,24 @@ pub(crate) mod test_interface {
  
          interface.renew_err = err;
      }
@@ -53,33 +57,50 @@ index 535634f..7d4e6df 100644
 +
 +        interface.write_err = err;
 +    }
++
++    pub(crate) async fn set_write_err_after_store(
++        interface: &ArcMutex<TestInterface>,
++        after_store: bool,
++    ) {
++        let mut interface = interface.lock().await;
++
++        interface.write_err_after_store = after_store;
++    }
  }
  
  #[cfg(test)]
-@@ -191,6 +202,10 @@ impl CertInterface for ArcMutex<TestInterface> {
+@@ -191,12 +213,22 @@ impl CertInterface for ArcMutex<TestInterface> {
      ) -> Result<(), crate::Error> {
          let mut interface = self.lock().await;
  
-+        if let Some(err) = &interface.write_err {
++        if !interface.write_err_after_store
++            && let Some(err) = &interface.write_err
++        {
 +            return Err(err.clone());
 +        }
 +
          interface
              .certs
              .insert(new_cert_chain.0.to_string(), new_cert_chain.1.to_vec())
+             .unwrap();
+         interface.keys.insert(key.0.to_string(), key.1).unwrap();
+ 
++        if let Some(err) = &interface.write_err {
++            return Err(err.clone());
++        }
++
+         Ok(())
+     }
+ }
 diff --git a/cert/cert-renewal/src/engine.rs b/cert/cert-renewal/src/engine.rs
-index b05b9db..cc38833 100644
+index b05b9db..b90fda2 100644
 --- a/cert/cert-renewal/src/engine.rs
 +++ b/cert/cert-renewal/src/engine.rs
-@@ -128,20 +128,37 @@ where
+@@ -128,20 +128,43 @@ where
          .renew_cert(&old_cert_chain, &credential.key_id)
          .await?;
  
-+    let prev = (
-+        credential.digest.clone(),
-+        credential.next_renewal,
-+        credential.retry_period,
-+    );
++    let prev = (credential.digest.clone(), credential.retry_period);
 +
      // This function may fail if `new_cert` is invalid or expired. Map these failures
      // to `Retryable` errors; discard `new_cert` and fall back to `old_cert` for now.
@@ -98,20 +119,30 @@ index b05b9db..cc38833 100644
 -        .await?;
 +        .await
 +    {
-+        // The old cert is still stored. Without its digest, the retry would see a changed cert
-+        // and drop it from renewal.
-+        (
-+            credential.digest,
-+            credential.next_renewal,
-+            credential.retry_period,
-+        ) = prev;
++        // write_credentials may fail before or after it stored the new cert. Keep the digest of
++        // the stored cert, or the retry sees a changed cert and drops it from renewal.
++        let old_cert_stored = credential
++            .interface
++            .get_cert(&credential.cert_id)
++            .await
++            .ok()
++            .and_then(|chain| {
++                chain
++                    .first()
++                    .and_then(|cert| cert.digest(openssl::hash::MessageDigest::sha256()).ok())
++            })
++            .is_some_and(|digest| digest.to_vec() == prev.0);
++
++        if old_cert_stored {
++            (credential.digest, credential.retry_period) = prev;
++        }
 +
 +        return Err(err);
 +    }
  
      log::info!(
          "Certificate {} was renewed. Next renewal at {}.",
-@@ -707,6 +724,79 @@ mod tests {
+@@ -707,6 +730,144 @@ mod tests {
          }
      }
  
@@ -134,7 +165,6 @@ index b05b9db..cc38833 100644
 +            .await
 +            .unwrap();
 +
-+        // Set writing the renewed cert to fail with a retryable error.
 +        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
 +
 +        // Advance time to within the renewal threshold and reschedule using a past time. This will
@@ -146,7 +176,6 @@ index b05b9db..cc38833 100644
 +            engine.reschedule_tx.send(Time::from(84)).unwrap();
 +        }
 +
-+        // Allow a short time for cert renewal to run.
 +        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 +
 +        // The credential should keep tracking the stored cert and be rescheduled using its retry
@@ -160,7 +189,6 @@ index b05b9db..cc38833 100644
 +            engine.credentials.push(credential);
 +        }
 +
-+        // Allow writes again. The retry should renew the cert.
 +        test_interface::set_write_err(&interface, None).await;
 +
 +        crate::test_time::set(89);
@@ -185,6 +213,74 @@ index b05b9db..cc38833 100644
 +
 +            let cert = interface.certs.get("cert-1").unwrap();
 +            assert_ne!(digest, calculate_digest(&cert[0]));
++        }
++    }
++
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn engine_renew_write_err_after_store() {
++        crate::test_time::reset();
++
++        let interface = test_interface::new();
++        let policy = RenewalPolicy {
++            threshold: Policy::Percentage(80),
++            retry: Policy::Percentage(4),
++        };
++
++        let cert = test_interface::new_cert(&interface, "cert-1", "key-1", "cert-1", 0, 100).await;
++        let digest = calculate_digest(&cert);
++
++        let engine = super::new::<Interface>();
++        super::add_credential(&engine, "cert-1", "key-1", policy, interface.clone())
++            .await
++            .unwrap();
++
++        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
++        test_interface::set_write_err_after_store(&interface, true).await;
++
++        crate::test_time::set(85);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(84)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        // The renewed cert is stored although the write failed, so the credential must track it.
++        let stored_digest = {
++            let interface = interface.lock().await;
++
++            calculate_digest(&interface.certs.get("cert-1").unwrap()[0])
++        };
++        assert_ne!(digest, stored_digest);
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_eq!(Time::from(89), credential.next_renewal);
++            assert_eq!(stored_digest, credential.digest);
++            engine.credentials.push(credential);
++        }
++
++        test_interface::set_write_err(&interface, None).await;
++
++        crate::test_time::set(89);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(88)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_ne!(stored_digest, credential.digest);
++            assert!(engine.credentials.is_empty());
 +        }
 +    }
 +

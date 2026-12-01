@@ -9,6 +9,8 @@ module identity on the hub and creates it again, even when DPS assigns
 the same hub and device.
 
 Write the backup back when provisioning fails and no new backup exists.
+A restart after a failed reprovision then starts from this backup, as it
+did before the reprovision, and does not contact DPS.
 
 Upstream-Status: Pending
 ---
