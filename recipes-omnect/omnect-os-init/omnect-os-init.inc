@@ -37,8 +37,6 @@ export OMNECT_PART_SIZE_DATA
 export BOOTLOADER_SEEK
 
 # Read by build.rs for flash mode 2.
-export OMNECT_PART_OFFSET_BOOT
-export OMNECT_PART_SIZE_BOOT
 export OMNECT_USER_ID
 
 do_install:append() {
