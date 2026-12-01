@@ -12,39 +12,44 @@ In aziot-identityd, write_credentials reprovisions the device. One hub or
 DPS error during that stops the identity cert renewal until identityd
 restarts.
 
-When write_credentials fails, read the stored cert again. If it is still
-the old cert, restore its digest and retry period, so the retry renews
-it. If the new cert was stored before the error, keep the new digest.
+When write_credentials fails, read the stored cert again. Keep the new
+digest only if the new cert is stored. Otherwise, also when the read
+fails, restore the old digest and retry period, so the retry renews the
+old cert.
 
 Upstream-Status: Pending
 ---
- cert/cert-renewal/src/cert_interface.rs |  32 +++++
- cert/cert-renewal/src/engine.rs         | 165 +++++++++++++++++++++++-
- 2 files changed, 195 insertions(+), 2 deletions(-)
+ cert/cert-renewal/src/cert_interface.rs |  57 +++++-
+ cert/cert-renewal/src/engine.rs         | 225 +++++++++++++++++++++++-
+ 2 files changed, 279 insertions(+), 3 deletions(-)
 
 diff --git a/cert/cert-renewal/src/cert_interface.rs b/cert/cert-renewal/src/cert_interface.rs
-index 535634f..855ef99 100644
+index 535634f..bbf3619 100644
 --- a/cert/cert-renewal/src/cert_interface.rs
 +++ b/cert/cert-renewal/src/cert_interface.rs
-@@ -56,6 +56,8 @@ pub(crate) struct TestInterface {
+@@ -56,6 +56,10 @@ pub(crate) struct TestInterface {
      pub keys: std::collections::BTreeMap<String, openssl::pkey::PKey<openssl::pkey::Private>>,
      pub certs: std::collections::BTreeMap<String, Vec<openssl::x509::X509>>,
      pub renew_err: Option<crate::Error>,
 +    pub write_err: Option<crate::Error>,
 +    pub write_err_after_store: bool,
++    pub get_err_after_write_err: bool,
++    pub get_err_pending: bool,
  }
  
  #[cfg(test)]
-@@ -71,6 +73,8 @@ pub(crate) mod test_interface {
+@@ -71,6 +75,10 @@ pub(crate) mod test_interface {
              keys: std::collections::BTreeMap::default(),
              certs: std::collections::BTreeMap::default(),
              renew_err: None,
 +            write_err: None,
 +            write_err_after_store: false,
++            get_err_after_write_err: false,
++            get_err_pending: false,
          };
  
          let interface = tokio::sync::Mutex::new(interface);
-@@ -117,6 +121,24 @@ pub(crate) mod test_interface {
+@@ -117,6 +125,33 @@ pub(crate) mod test_interface {
  
          interface.renew_err = err;
      }
@@ -66,17 +71,43 @@ index 535634f..855ef99 100644
 +
 +        interface.write_err_after_store = after_store;
 +    }
++
++    pub(crate) async fn set_get_err_after_write_err(
++        interface: &ArcMutex<TestInterface>,
++        get_err: bool,
++    ) {
++        let mut interface = interface.lock().await;
++
++        interface.get_err_after_write_err = get_err;
++    }
  }
  
  #[cfg(test)]
-@@ -191,12 +213,22 @@ impl CertInterface for ArcMutex<TestInterface> {
+@@ -125,7 +160,13 @@ impl CertInterface for ArcMutex<TestInterface> {
+     type NewKey = openssl::pkey::PKey<openssl::pkey::Private>;
+ 
+     async fn get_cert(&mut self, cert_id: &str) -> Result<Vec<openssl::x509::X509>, crate::Error> {
+-        let interface = self.lock().await;
++        let mut interface = self.lock().await;
++
++        if interface.get_err_pending {
++            interface.get_err_pending = false;
++
++            return Err(crate::Error::retryable_error("failed to get cert"));
++        }
+ 
+         if let Some(cert) = interface.certs.get(cert_id) {
+             Ok(cert.clone())
+@@ -191,12 +232,26 @@ impl CertInterface for ArcMutex<TestInterface> {
      ) -> Result<(), crate::Error> {
          let mut interface = self.lock().await;
  
 +        if !interface.write_err_after_store
-+            && let Some(err) = &interface.write_err
++            && let Some(err) = interface.write_err.clone()
 +        {
-+            return Err(err.clone());
++            interface.get_err_pending = interface.get_err_after_write_err;
++
++            return Err(err);
 +        }
 +
          interface
@@ -85,18 +116,20 @@ index 535634f..855ef99 100644
              .unwrap();
          interface.keys.insert(key.0.to_string(), key.1).unwrap();
  
-+        if let Some(err) = &interface.write_err {
-+            return Err(err.clone());
++        if let Some(err) = interface.write_err.clone() {
++            interface.get_err_pending = interface.get_err_after_write_err;
++
++            return Err(err);
 +        }
 +
          Ok(())
      }
  }
 diff --git a/cert/cert-renewal/src/engine.rs b/cert/cert-renewal/src/engine.rs
-index b05b9db..b90fda2 100644
+index b05b9db..1b95772 100644
 --- a/cert/cert-renewal/src/engine.rs
 +++ b/cert/cert-renewal/src/engine.rs
-@@ -128,20 +128,43 @@ where
+@@ -128,20 +128,44 @@ where
          .renew_cert(&old_cert_chain, &credential.key_id)
          .await?;
  
@@ -119,9 +152,10 @@ index b05b9db..b90fda2 100644
 -        .await?;
 +        .await
 +    {
-+        // write_credentials may fail before or after it stored the new cert. Keep the digest of
-+        // the stored cert, or the retry sees a changed cert and drops it from renewal.
-+        let old_cert_stored = credential
++        // write_credentials may fail before or after it stored the new cert. Keep the new digest
++        // only if the new cert is stored, or the retry sees a changed cert and drops it from
++        // renewal. A failed read most likely means the store failed too.
++        let new_cert_stored = credential
 +            .interface
 +            .get_cert(&credential.cert_id)
 +            .await
@@ -131,9 +165,9 @@ index b05b9db..b90fda2 100644
 +                    .first()
 +                    .and_then(|cert| cert.digest(openssl::hash::MessageDigest::sha256()).ok())
 +            })
-+            .is_some_and(|digest| digest.to_vec() == prev.0);
++            .is_some_and(|digest| digest.to_vec() == credential.digest);
 +
-+        if old_cert_stored {
++        if !new_cert_stored {
 +            (credential.digest, credential.retry_period) = prev;
 +        }
 +
@@ -142,7 +176,7 @@ index b05b9db..b90fda2 100644
  
      log::info!(
          "Certificate {} was renewed. Next renewal at {}.",
-@@ -707,6 +730,144 @@ mod tests {
+@@ -707,6 +731,203 @@ mod tests {
          }
      }
  
@@ -280,6 +314,65 @@ index b05b9db..b90fda2 100644
 +
 +            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
 +            assert_ne!(stored_digest, credential.digest);
++            assert!(engine.credentials.is_empty());
++        }
++    }
++
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn engine_renew_write_err_get_err() {
++        crate::test_time::reset();
++
++        let interface = test_interface::new();
++        let policy = RenewalPolicy {
++            threshold: Policy::Percentage(80),
++            retry: Policy::Percentage(4),
++        };
++
++        let cert = test_interface::new_cert(&interface, "cert-1", "key-1", "cert-1", 0, 100).await;
++        let digest = calculate_digest(&cert);
++
++        let engine = super::new::<Interface>();
++        super::add_credential(&engine, "cert-1", "key-1", policy, interface.clone())
++            .await
++            .unwrap();
++
++        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
++        test_interface::set_get_err_after_write_err(&interface, true).await;
++
++        crate::test_time::set(85);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(84)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_eq!(digest, credential.digest);
++            engine.credentials.push(credential);
++        }
++
++        test_interface::set_write_err(&interface, None).await;
++
++        crate::test_time::set(89);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(88)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_ne!(digest, credential.digest);
 +            assert!(engine.credentials.is_empty());
 +        }
 +    }
