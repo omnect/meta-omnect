@@ -1,0 +1,1 @@
+- [ ] The title says what a customer notices; a breaking change has `!` in the title and a `BREAKING CHANGE:` paragraph, a notable change a `NOTE:` paragraph ([rules](https://github.com/omnect/meta-omnect/blob/main/CONTRIBUTING.md))
