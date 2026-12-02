@@ -60,9 +60,13 @@ software_version_file="/etc/sw-versions"
 public_key_file="/usr/share/swupdate/public.pem"
 
 #
-# For install task, the --image-file <image_file_name> option must be specified.
+# For install and apply, the --image-file <image_file_name> option must be specified.
 #
 image_file=""
+
+# holds the image of the last successful install in this boot: apply writes the bootloader only of
+# that image, after its rootfs was written
+install_done_file="/tmp/omnect-update-installed"
 
 #
 # Device Update specific arguments
@@ -690,7 +694,14 @@ InstallUpdate() {
 
     is_installed_ret=$?
 
-    if [[ $is_installed_ret -ne 0 ]]; then
+    # a refused or failed install must not leave the marker of an earlier one for apply. /tmp has the
+    # sticky bit, so a marker of another user, e.g. root after a manual install, cannot be removed.
+    if ! rm -f "${install_done_file}"; then
+        resultCode=0
+        make_swupdate_handler_erc 303 extendedResultCode
+        resultDetails="Cannot remove ${install_done_file}: remove it as its owner or reboot."
+        log_error "$resultDetails"
+    elif [[ $is_installed_ret -ne 0 ]]; then
         # is_installed functin failed to execute.
         resultCode=0
         make_swupdate_handler_erc "$is_installed_ret" extendedResultCode
@@ -759,6 +770,7 @@ InstallUpdate() {
                 ret_val=$?
             fi
 
+            [[ $ret_val -ne 0 ]] || echo "${image_file}" > "${install_done_file}" || ret_val=$?
             if [[ $ret_val -eq 0 ]]; then
                 resultCode=600
                 extendedResultCode=0
@@ -772,7 +784,7 @@ InstallUpdate() {
             echo "Image file ${image_file} was not found." >> "${log_file}"
             resultCode=0
             # ADUC_ERC_SWUPDATE_HANDLER_INSTALL_FAILURE_IMAGE_FILE_NOT_FOUND (0x202)
-            extendedResultCode=0x30100202
+            extendedResultCode=$((0x30100202))
             resultDetails="Image file ${image_file} was not found."
         fi
         ret_val=0
@@ -812,25 +824,29 @@ ApplyUpdate() {
 
     # with the marker the bootloader was already written in this boot: only the switch is left
     if [ ! -f "/tmp/omnect-bootloader-update" ]; then
-        if [[ -f "${image_file}" ]]; then
+        if [[ ! -f "${image_file}" ]]; then
+            ret_val=1
+            # ADUC_ERC_SWUPDATE_HANDLER_INSTALL_FAILURE_IMAGE_FILE_NOT_FOUND (0x202)
+            extendedResultCode=$((0x30100202))
+            resultDetails="Apply needs --swu-file with the image of the install."
+        elif [[ ! -f "${install_done_file}" ]] || [[ "$(< "${install_done_file}")" != "${image_file}" ]]; then
+            ret_val=1
+            make_swupdate_handler_erc 302 extendedResultCode
+            resultDetails="No successful install of this image in this boot: run install before apply."
+        else
             InstallBootloader
             ret_val=$?
             [[ $ret_val -eq 0 ]] || resultDetails="Failed to update the bootloader."
-        else
-            ret_val=1
-            resultDetails="Image file \"${image_file}\" was not found: apply needs --swu-file."
         fi
     fi
 
-    if [[ $ret_val -ne 0 ]]; then
-        log_error "$resultDetails"
-    elif [ -f "/tmp/omnect-bootloader-update" ]; then
+    if [[ $ret_val -eq 0 ]] && [ -f "/tmp/omnect-bootloader-update" ]; then
         # the bootloader cannot be rolled back, so the update is not validated: switch directly
         SwitchToUpdatePart
         ret_val=$?
-        [[ $ret_val -eq 0 ]] || resultDetails="Cannot set update partition."
+        [[ $ret_val -eq 0 ]] || resultDetails="Cannot complete the switch to the update partition."
         echo "use omnect_os_bootpart environment" >> "${log_file}"
-    else
+    elif [[ $ret_val -eq 0 ]]; then
         # bootargs handling
         # normally we would use omnect_extra_bootargs.sh here, but as long as we have to support updates from releases prior to 5.0.16 where it isn't available, the logic has to be implemented here directly.
         # TODO: switch to omnect_extra_bootargs.sh once no supported release is older than 5.0.16 (updates from 5.0.9 on dehndetect)
@@ -879,7 +895,7 @@ ApplyUpdate() {
         resultDetails=""
     else
         resultCode=0
-        make_swupdate_handler_erc "$ret_val" extendedResultCode
+        [[ $extendedResultCode -ne 0 ]] || make_swupdate_handler_erc "$ret_val" extendedResultCode
         log_error "$resultDetails"
     fi
 
@@ -988,6 +1004,7 @@ CancelUpdate() {
     log_info "CancelUpdate called"
 
     echo "Cancelling update." >> "${log_file}"
+    rm -f "${install_done_file}"
     resultCode=0
     extendedResultCode=0
     resultDetails=""
