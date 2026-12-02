@@ -23,8 +23,8 @@ Upstream-Status: Pending
 ---
  cert/cert-renewal/src/cert_interface.rs |  32 ++
  cert/cert-renewal/src/credential.rs     |   3 +
- cert/cert-renewal/src/engine.rs         | 439 ++++++++++++++++++++++--
- 3 files changed, 449 insertions(+), 25 deletions(-)
+ cert/cert-renewal/src/engine.rs         | 505 ++++++++++++++++++++++--
+ 3 files changed, 515 insertions(+), 25 deletions(-)
 
 diff --git a/cert/cert-renewal/src/cert_interface.rs b/cert/cert-renewal/src/cert_interface.rs
 index 535634f..3169648 100644
@@ -125,7 +125,7 @@ index 3db8be0..7618da9 100644
  
          Ok(())
 diff --git a/cert/cert-renewal/src/engine.rs b/cert/cert-renewal/src/engine.rs
-index b05b9db..c7bb194 100644
+index b05b9db..f8f8d37 100644
 --- a/cert/cert-renewal/src/engine.rs
 +++ b/cert/cert-renewal/src/engine.rs
 @@ -110,17 +110,18 @@ where
@@ -313,7 +313,7 @@ index b05b9db..c7bb194 100644
      }
  }
  
-@@ -707,6 +754,348 @@ mod tests {
+@@ -707,6 +754,414 @@ mod tests {
          }
      }
  
@@ -646,6 +646,72 @@ index b05b9db..c7bb194 100644
 +        {
 +            let engine = engine.lock().await;
 +            engine.reschedule_tx.send(Time::from(84)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_ne!(stored_digest, credential.digest);
++            assert!(engine.credentials.is_empty());
++        }
++    }
++
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn engine_get_expired_write_err_after_store() {
++        crate::test_time::reset();
++
++        let interface = test_interface::new();
++        let policy = RenewalPolicy {
++            threshold: Policy::Percentage(80),
++            retry: Policy::Percentage(4),
++        };
++
++        let cert = test_interface::new_cert(&interface, "cert-1", "key-1", "cert-1", 0, 50).await;
++        let digest = calculate_digest(&cert);
++
++        let engine = super::new::<Interface>();
++        super::add_credential(&engine, "cert-1", "key-1", policy, interface.clone())
++            .await
++            .unwrap();
++
++        // Getting the expired cert renews it, and the write fails after it stored the new cert.
++        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
++        test_interface::set_write_err_after_store(&interface, true).await;
++
++        crate::test_time::set(55);
++
++        super::get_credential(&engine, "cert-1", "key-1")
++            .await
++            .unwrap_err();
++
++        let stored_digest = {
++            let interface = interface.lock().await;
++
++            calculate_digest(&interface.certs.get("cert-1").unwrap()[0])
++        };
++        assert_ne!(digest, stored_digest);
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_eq!(Time::from(57), credential.next_renewal);
++            assert_eq!(digest, credential.digest);
++            assert_eq!(Some(&stored_digest), credential.pending_digest.as_ref());
++            engine.credentials.push(credential);
++        }
++
++        test_interface::set_write_err(&interface, None).await;
++
++        crate::test_time::set(57);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(56)).unwrap();
 +        }
 +
 +        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
