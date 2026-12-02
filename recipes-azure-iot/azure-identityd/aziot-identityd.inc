@@ -11,6 +11,8 @@ SRC_URI += " \
     file://apply_doesnt_restart_services.patch \
     file://send_sd_notify.patch \
     file://keep_module_identities_on_same_device.patch \
+    file://keep_cert_digest_on_failed_write.patch \
+    file://keep_device_backup_on_failed_reprovision.patch \
 "
 
 # workspace

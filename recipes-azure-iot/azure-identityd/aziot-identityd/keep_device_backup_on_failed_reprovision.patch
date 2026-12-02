@@ -1,0 +1,132 @@
+Subject: [PATCH] identityd: keep the device backup when an API reprovision
+ fails
+
+An API reprovision removes the device info backup before it provisions
+again and writes it back only after provisioning succeeded. If
+provisioning fails, the backup is gone. The next API reprovision then
+has no previous device to compare with, so reconciliation deletes every
+module identity on the hub and creates it again, even when DPS assigns
+the same hub and device.
+
+Write the backup back when provisioning fails and no new backup exists.
+A restart after a failed reprovision then starts from this backup, as it
+did before the reprovision, and does not contact DPS.
+
+Upstream-Status: Pending
+---
+ identity/aziot-identityd/src/identity.rs | 50 +++++++++++++++++++++++-
+ identity/aziot-identityd/src/lib.rs      | 13 ++++--
+ 2 files changed, 59 insertions(+), 4 deletions(-)
+
+diff --git a/identity/aziot-identityd/src/identity.rs b/identity/aziot-identityd/src/identity.rs
+index 79d5103..e2acfb0 100644
+--- a/identity/aziot-identityd/src/identity.rs
++++ b/identity/aziot-identityd/src/identity.rs
+@@ -120,6 +120,13 @@ impl IdentityManager {
+         }
+     }
+ 
++    /// Writes `prev` back as the device backup after a failed reprovision. Without it, the next
++    /// reprovision has no backup to compare with and deletes and creates every module identity
++    /// again, even for the same hub and device.
++    pub fn keep_device_backup(&self, prev: &HubDeviceInfo) {
++        write_device_backup_if_missing(&self.homedir_path, prev);
++    }
++
+     pub async fn create_module_identity(&self, module_id: &str) -> Result<Identity, Error> {
+         if module_id.trim().is_empty() {
+             return Err(Error::invalid_parameter(
+@@ -1112,6 +1119,24 @@ fn write_device_backup_if_unchanged(
+     true
+ }
+ 
++fn write_device_backup_if_missing(homedir_path: &Path, prev: &HubDeviceInfo) -> bool {
++    let path = homedir_path.join(DEVICE_BACKUP_LOCATION);
++
++    if path.exists() {
++        return false;
++    }
++
++    let device_status = toml::to_string(prev).expect("serializing device info cannot fail");
++
++    if let Err(err) = std::fs::write(path, device_status) {
++        log::warn!("Failed to restore device info backup: {err}");
++
++        return false;
++    }
++
++    true
++}
++
+ #[derive(Debug, Eq, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize)]
+ pub struct HubDeviceInfo {
+     pub hub_name: String,
+@@ -1321,7 +1346,8 @@ impl ModuleBackup {
+ #[cfg(test)]
+ mod tests {
+     use super::{
+-        DEVICE_BACKUP_LOCATION, HubDeviceInfo, read_device_backup, write_device_backup_if_unchanged,
++        DEVICE_BACKUP_LOCATION, HubDeviceInfo, read_device_backup, write_device_backup_if_missing,
++        write_device_backup_if_unchanged,
+     };
+ 
+     fn device_info(hub_name: &str, device_id: &str) -> HubDeviceInfo {
+@@ -1385,4 +1411,26 @@ mod tests {
+         ));
+         assert!(!homedir.join(DEVICE_BACKUP_LOCATION).exists());
+     }
++
++    #[test]
++    fn device_backup_kept_after_failed_reprovision() {
++        let homedir = homedir("failed-reprovision");
++        let info = device_info("hub", "device");
++
++        assert!(write_device_backup_if_missing(&homedir, &info));
++        assert_eq!(read_device_backup(&homedir), Some(info));
++    }
++
++    #[test]
++    fn device_backup_not_overwritten_after_failed_reprovision() {
++        let homedir = homedir("backup-present");
++        let curr = device_info("other-hub", "device");
++
++        assert!(write_device_backup_if_unchanged(&homedir, &curr, &curr));
++        assert!(!write_device_backup_if_missing(
++            &homedir,
++            &device_info("hub", "device")
++        ));
++        assert_eq!(read_device_backup(&homedir), Some(curr));
++    }
+ }
+diff --git a/identity/aziot-identityd/src/lib.rs b/identity/aziot-identityd/src/lib.rs
+index 6448d95..a3e86d9 100644
+--- a/identity/aziot-identityd/src/lib.rs
++++ b/identity/aziot-identityd/src/lib.rs
+@@ -544,17 +544,24 @@ impl Api {
+                 // - The Startup trigger is a new process, so it will not have a device in memory
+                 self.id_manager.clear_device();
+ 
+-                self.id_manager
++                let provisioned = self
++                    .id_manager
+                     .provision_device(
+                         self.settings.provisioning.clone(),
+                         false,
+                         credential_override,
+                     )
+-                    .await?;
++                    .await;
+ 
+                 if let Some(prev_device) = prev_device {
+-                    self.id_manager.restore_device_backup(&prev_device);
++                    if provisioned.is_ok() {
++                        self.id_manager.restore_device_backup(&prev_device);
++                    } else {
++                        self.id_manager.keep_device_backup(&prev_device);
++                    }
+                 }
++
++                provisioned?;
+             }
+             ReprovisionTrigger::Startup => {
+                 self.id_manager

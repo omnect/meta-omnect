@@ -1,0 +1,730 @@
+Subject: [PATCH] cert-renewal: accept the old and the new cert after a failed
+ write
+
+renew_cert sets the credential digest to the renewed cert before
+write_credentials runs. If write_credentials fails before it stored the
+new cert, the old cert stays in storage, but the credential holds the
+digest of the new one. The retry then finds a "changed" cert, fails with
+a fatal error and drops the cert from auto-renewal. The cert expires
+without another renewal attempt.
+
+In aziot-identityd, write_credentials reprovisions the device. One hub or
+DPS error during that stops the identity cert renewal until identityd
+restarts.
+
+write_credentials may also fail after it stored the new cert, so after a
+failed write either cert may be stored. Keep the digest of the cert that
+was renewed and remember the digest of the new cert as pending. The next
+renewal accepts both. The renewal inside get_cert_chain (add_credential,
+get_credential) does the same; the expiry check moves to its callers, so
+a pending digest is kept for an expired cert too.
+
+Upstream-Status: Pending
+---
+ cert/cert-renewal/src/cert_interface.rs |  32 ++
+ cert/cert-renewal/src/credential.rs     |   3 +
+ cert/cert-renewal/src/engine.rs         | 505 ++++++++++++++++++++++--
+ 3 files changed, 515 insertions(+), 25 deletions(-)
+
+diff --git a/cert/cert-renewal/src/cert_interface.rs b/cert/cert-renewal/src/cert_interface.rs
+index 535634f..3169648 100644
+--- a/cert/cert-renewal/src/cert_interface.rs
++++ b/cert/cert-renewal/src/cert_interface.rs
+@@ -56,6 +56,8 @@ pub(crate) struct TestInterface {
+     pub keys: std::collections::BTreeMap<String, openssl::pkey::PKey<openssl::pkey::Private>>,
+     pub certs: std::collections::BTreeMap<String, Vec<openssl::x509::X509>>,
+     pub renew_err: Option<crate::Error>,
++    pub write_err: Option<crate::Error>,
++    pub write_err_after_store: bool,
+ }
+ 
+ #[cfg(test)]
+@@ -71,6 +73,8 @@ pub(crate) mod test_interface {
+             keys: std::collections::BTreeMap::default(),
+             certs: std::collections::BTreeMap::default(),
+             renew_err: None,
++            write_err: None,
++            write_err_after_store: false,
+         };
+ 
+         let interface = tokio::sync::Mutex::new(interface);
+@@ -117,6 +121,24 @@ pub(crate) mod test_interface {
+ 
+         interface.renew_err = err;
+     }
++
++    pub(crate) async fn set_write_err(
++        interface: &ArcMutex<TestInterface>,
++        err: Option<crate::Error>,
++    ) {
++        let mut interface = interface.lock().await;
++
++        interface.write_err = err;
++    }
++
++    pub(crate) async fn set_write_err_after_store(
++        interface: &ArcMutex<TestInterface>,
++        after_store: bool,
++    ) {
++        let mut interface = interface.lock().await;
++
++        interface.write_err_after_store = after_store;
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -191,12 +213,22 @@ impl CertInterface for ArcMutex<TestInterface> {
+     ) -> Result<(), crate::Error> {
+         let mut interface = self.lock().await;
+ 
++        if !interface.write_err_after_store
++            && let Some(err) = interface.write_err.clone()
++        {
++            return Err(err);
++        }
++
+         interface
+             .certs
+             .insert(new_cert_chain.0.to_string(), new_cert_chain.1.to_vec())
+             .unwrap();
+         interface.keys.insert(key.0.to_string(), key.1).unwrap();
+ 
++        if let Some(err) = interface.write_err.clone() {
++            return Err(err);
++        }
++
+         Ok(())
+     }
+ }
+diff --git a/cert/cert-renewal/src/credential.rs b/cert/cert-renewal/src/credential.rs
+index 3db8be0..7618da9 100644
+--- a/cert/cert-renewal/src/credential.rs
++++ b/cert/cert-renewal/src/credential.rs
+@@ -107,6 +107,7 @@ where
+     pub(crate) next_renewal: crate::Time,
+     pub(crate) cert_id: String,
+     pub(crate) digest: Vec<u8>,
++    pub(crate) pending_digest: Option<Vec<u8>>,
+     pub(crate) key_id: String,
+     pub(crate) retry_period: i64,
+     pub(crate) policy: crate::RenewalPolicy,
+@@ -166,6 +167,7 @@ where
+             next_renewal,
+             cert_id: cert_id.to_string(),
+             digest,
++            pending_digest: None,
+             key_id: key_id.to_string(),
+             retry_period,
+             policy,
+@@ -184,6 +186,7 @@ where
+ 
+         self.next_renewal = next_renewal;
+         self.digest = digest;
++        self.pending_digest = None;
+         self.retry_period = retry_period;
+ 
+         Ok(())
+diff --git a/cert/cert-renewal/src/engine.rs b/cert/cert-renewal/src/engine.rs
+index b05b9db..f8f8d37 100644
+--- a/cert/cert-renewal/src/engine.rs
++++ b/cert/cert-renewal/src/engine.rs
+@@ -110,17 +110,18 @@ where
+         ));
+     }
+ 
+-    // Check that the cert digest is the same as the last renewal. Renew certs only if the digests match.
+-    if let Ok(digest) = old_cert_chain[0].digest(openssl::hash::MessageDigest::sha256()) {
+-        if digest.to_vec() != credential.digest {
+-            return Err(crate::Error::Fatal(
+-                "certificate has changed since last renewal".to_string(),
+-            ));
+-        }
+-    } else {
++    // Renew only the cert from the last renewal, or the cert that a failed write may have stored.
++    let Ok(old_digest) = old_cert_chain[0].digest(openssl::hash::MessageDigest::sha256()) else {
+         return Err(crate::Error::Fatal(
+             "could not calculate cert digest".to_string(),
+         ));
++    };
++    let old_digest = old_digest.to_vec();
++
++    if old_digest != credential.digest && credential.pending_digest.as_ref() != Some(&old_digest) {
++        return Err(crate::Error::Fatal(
++            "certificate has changed since last renewal".to_string(),
++        ));
+     }
+ 
+     let (new_cert, key) = credential
+@@ -128,20 +129,30 @@ where
+         .renew_cert(&old_cert_chain, &credential.key_id)
+         .await?;
+ 
++    let retry_period = credential.retry_period;
++
+     // This function may fail if `new_cert` is invalid or expired. Map these failures
+     // to `Retryable` errors; discard `new_cert` and fall back to `old_cert` for now.
+     credential
+         .reset(&new_cert[0])
+         .map_err(|err| crate::Error::Retryable(err.to_string()))?;
+ 
+-    credential
++    if let Err(err) = credential
+         .interface
+         .write_credentials(
+             &old_cert_chain,
+             (&credential.cert_id, &new_cert),
+             (&credential.key_id, key),
+         )
+-        .await?;
++        .await
++    {
++        // write_credentials may fail before or after it stored the new cert, so the retry
++        // must accept both certs.
++        credential.pending_digest = Some(std::mem::replace(&mut credential.digest, old_digest));
++        credential.retry_period = retry_period;
++
++        return Err(err);
++    }
+ 
+     log::info!(
+         "Certificate {} was renewed. Next renewal at {}.",
+@@ -187,8 +198,14 @@ where
+ {
+     let mut engine = engine.lock().await;
+ 
+-    let (cert_chain, _) = get_cert_chain(&mut interface, cert_id, key_id, &policy).await?;
+-    let credential = crate::Credential::new(cert_id, &cert_chain[0], key_id, policy, interface)?;
++    let (cert_chain, renewal) = get_cert_chain(&mut interface, cert_id, key_id, &policy).await?;
++    check_expiry(cert_id, &cert_chain)?;
++    let mut credential =
++        crate::Credential::new(cert_id, &cert_chain[0], key_id, policy, interface)?;
++
++    if let Renewal::WriteFailed(pending_digest) = renewal {
++        credential.pending_digest = Some(pending_digest);
++    }
+ 
+     log::info!(
+         "Certificate {} will be auto-renewed. Next renewal at {}.",
+@@ -240,18 +257,32 @@ where
+     )
+     .await
+     {
+-        Ok((cert_chain, cert_renewed)) => {
+-            if cert_renewed {
+-                credential.reset(&cert_chain[0])?;
++        Ok((cert_chain, renewal)) => {
++            if let Renewal::WriteFailed(pending_digest) = &renewal {
++                credential.digest = cert_chain[0]
++                    .digest(openssl::hash::MessageDigest::sha256())
++                    .map_err(|_| crate::Error::fatal_error("failed to compute cert digest"))?
++                    .to_vec();
++                credential.pending_digest = Some(pending_digest.clone());
+             }
+ 
+-            match credential.interface.get_key(key_id).await {
+-                Ok(key) => Ok((cert_chain, key)),
+-                Err(crate::Error::Retryable(message)) => {
+-                    Err(crate::Error::retryable_error(message))
++            if let Err(err) = check_expiry(cert_id, &cert_chain) {
++                credential.next_renewal = crate::Time::now() + credential.retry_period;
++
++                Err(err)
++            } else {
++                if let Renewal::Renewed = renewal {
++                    credential.reset(&cert_chain[0])?;
+                 }
+-                Err(crate::Error::Fatal(message)) => {
+-                    return Err(crate::Error::fatal_error(message));
++
++                match credential.interface.get_key(key_id).await {
++                    Ok(key) => Ok((cert_chain, key)),
++                    Err(crate::Error::Retryable(message)) => {
++                        Err(crate::Error::retryable_error(message))
++                    }
++                    Err(crate::Error::Fatal(message)) => {
++                        return Err(crate::Error::fatal_error(message));
++                    }
+                 }
+             }
+         }
+@@ -283,17 +314,23 @@ where
+     engine.credentials.clear();
+ }
+ 
++enum Renewal {
++    None,
++    Renewed,
++    WriteFailed(Vec<u8>),
++}
++
+ async fn get_cert_chain<I>(
+     interface: &mut I,
+     cert_id: &str,
+     key_id: &str,
+     policy: &crate::RenewalPolicy,
+-) -> Result<(Vec<openssl::x509::X509>, bool), crate::Error>
++) -> Result<(Vec<openssl::x509::X509>, Renewal), crate::Error>
+ where
+     I: crate::CertInterface,
+ {
+     let mut cert_chain = interface.get_cert(cert_id).await?;
+-    let mut cert_renewed = false;
++    let mut renewal = Renewal::None;
+ 
+     if cert_chain.is_empty() {
+         return Err(crate::Error::Fatal(
+@@ -310,12 +347,18 @@ where
+                 {
+                     Ok(()) => {
+                         cert_chain = new_cert_chain;
+-                        cert_renewed = true;
++                        renewal = Renewal::Renewed;
+                     }
+                     Err(crate::Error::Retryable(message)) => {
+                         log::warn!(
+                             "Tried to renew {cert_id}, but failed to write new cert: {message}."
+                         );
++
++                        if let Some(digest) = new_cert_chain.first().and_then(|cert| {
++                            cert.digest(openssl::hash::MessageDigest::sha256()).ok()
++                        }) {
++                            renewal = Renewal::WriteFailed(digest.to_vec());
++                        }
+                     }
+                     Err(crate::Error::Fatal(message)) => {
+                         log::error!("Failed to write new cert {cert_id}: {message}.");
+@@ -335,6 +378,10 @@ where
+         }
+     }
+ 
++    Ok((cert_chain, renewal))
++}
++
++fn check_expiry(cert_id: &str, cert_chain: &[openssl::x509::X509]) -> Result<(), crate::Error> {
+     let expiry = crate::Time::from(cert_chain[0].not_after());
+ 
+     if expiry.in_past() {
+@@ -343,7 +390,7 @@ where
+ 
+         Err(crate::Error::retryable_error(message))
+     } else {
+-        Ok((cert_chain, cert_renewed))
++        Ok(())
+     }
+ }
+ 
+@@ -707,6 +754,414 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn engine_renew_write_err() {
++        crate::test_time::reset();
++
++        let interface = test_interface::new();
++        let policy = RenewalPolicy {
++            threshold: Policy::Percentage(80),
++            retry: Policy::Percentage(4),
++        };
++
++        let cert = test_interface::new_cert(&interface, "cert-1", "key-1", "cert-1", 0, 100).await;
++        let digest = calculate_digest(&cert);
++
++        let engine = super::new::<Interface>();
++        super::add_credential(&engine, "cert-1", "key-1", policy, interface.clone())
++            .await
++            .unwrap();
++
++        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
++
++        // Advance time to within the renewal threshold and reschedule using a past time. This will
++        // immediately trigger the renewal flow.
++        crate::test_time::set(85);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(84)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        // The credential should keep tracking the stored cert and be rescheduled using its retry
++        // policy.
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_eq!(Time::from(89), credential.next_renewal);
++            assert_eq!(digest, credential.digest);
++            engine.credentials.push(credential);
++        }
++
++        test_interface::set_write_err(&interface, None).await;
++
++        crate::test_time::set(89);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(88)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_ne!(digest, credential.digest);
++            assert!(engine.credentials.is_empty());
++        }
++
++        {
++            let interface = interface.lock().await;
++
++            let cert = interface.certs.get("cert-1").unwrap();
++            assert_ne!(digest, calculate_digest(&cert[0]));
++        }
++    }
++
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn engine_renew_write_err_after_store() {
++        crate::test_time::reset();
++
++        let interface = test_interface::new();
++        let policy = RenewalPolicy {
++            threshold: Policy::Percentage(80),
++            retry: Policy::Percentage(4),
++        };
++
++        let cert = test_interface::new_cert(&interface, "cert-1", "key-1", "cert-1", 0, 100).await;
++        let digest = calculate_digest(&cert);
++
++        let engine = super::new::<Interface>();
++        super::add_credential(&engine, "cert-1", "key-1", policy, interface.clone())
++            .await
++            .unwrap();
++
++        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
++        test_interface::set_write_err_after_store(&interface, true).await;
++
++        crate::test_time::set(85);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(84)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        // The renewed cert is stored although the write failed, so the retry must accept it.
++        let stored_digest = {
++            let interface = interface.lock().await;
++
++            calculate_digest(&interface.certs.get("cert-1").unwrap()[0])
++        };
++        assert_ne!(digest, stored_digest);
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_eq!(Time::from(89), credential.next_renewal);
++            assert_eq!(digest, credential.digest);
++            assert_eq!(Some(&stored_digest), credential.pending_digest.as_ref());
++            engine.credentials.push(credential);
++        }
++
++        test_interface::set_write_err(&interface, None).await;
++
++        crate::test_time::set(89);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(88)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_ne!(stored_digest, credential.digest);
++            assert!(engine.credentials.is_empty());
++        }
++    }
++
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn engine_renew_write_err_after_store_twice() {
++        crate::test_time::reset();
++
++        let interface = test_interface::new();
++        let policy = RenewalPolicy {
++            threshold: Policy::Percentage(80),
++            retry: Policy::Percentage(4),
++        };
++
++        test_interface::new_cert(&interface, "cert-1", "key-1", "cert-1", 0, 100).await;
++
++        let engine = super::new::<Interface>();
++        super::add_credential(&engine, "cert-1", "key-1", policy, interface.clone())
++            .await
++            .unwrap();
++
++        // The first write stores the renewed cert and fails.
++        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
++        test_interface::set_write_err_after_store(&interface, true).await;
++
++        crate::test_time::set(85);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(84)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        let stored_digest = {
++            let interface = interface.lock().await;
++
++            calculate_digest(&interface.certs.get("cert-1").unwrap()[0])
++        };
++
++        // The retry renews the stored cert, but its write fails before it stores the new cert.
++        test_interface::set_write_err_after_store(&interface, false).await;
++
++        crate::test_time::set(89);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(88)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_eq!(Time::from(93), credential.next_renewal);
++            assert_eq!(stored_digest, credential.digest);
++            engine.credentials.push(credential);
++        }
++
++        test_interface::set_write_err(&interface, None).await;
++
++        crate::test_time::set(93);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(92)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_ne!(stored_digest, credential.digest);
++            assert_eq!(None, credential.pending_digest);
++            assert!(engine.credentials.is_empty());
++        }
++    }
++
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn engine_add_write_err_after_store() {
++        crate::test_time::reset();
++
++        let interface = test_interface::new();
++        let policy = RenewalPolicy {
++            threshold: Policy::Percentage(80),
++            retry: Policy::Percentage(4),
++        };
++
++        // The cert is within its renewal threshold, so adding it renews it.
++        let cert = test_interface::new_cert(&interface, "cert-1", "key-1", "cert-1", -90, 10).await;
++        let digest = calculate_digest(&cert);
++
++        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
++        test_interface::set_write_err_after_store(&interface, true).await;
++
++        let engine = super::new::<Interface>();
++        super::add_credential(&engine, "cert-1", "key-1", policy, interface.clone())
++            .await
++            .unwrap();
++
++        let stored_digest = {
++            let interface = interface.lock().await;
++
++            calculate_digest(&interface.certs.get("cert-1").unwrap()[0])
++        };
++        assert_ne!(digest, stored_digest);
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_eq!(Time::from(4), credential.next_renewal);
++            assert_eq!(digest, credential.digest);
++            assert_eq!(Some(&stored_digest), credential.pending_digest.as_ref());
++            engine.credentials.push(credential);
++        }
++
++        test_interface::set_write_err(&interface, None).await;
++
++        crate::test_time::set(4);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(3)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_ne!(stored_digest, credential.digest);
++            assert!(engine.credentials.is_empty());
++        }
++    }
++
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn engine_get_write_err_after_store() {
++        crate::test_time::reset();
++
++        let interface = test_interface::new();
++        let policy = RenewalPolicy {
++            threshold: Policy::Percentage(80),
++            retry: Policy::Percentage(4),
++        };
++
++        let cert = test_interface::new_cert(&interface, "cert-1", "key-1", "cert-1", 0, 100).await;
++        let digest = calculate_digest(&cert);
++
++        let engine = super::new::<Interface>();
++        super::add_credential(&engine, "cert-1", "key-1", policy, interface.clone())
++            .await
++            .unwrap();
++
++        // Getting the cert within its renewal threshold renews it.
++        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
++        test_interface::set_write_err_after_store(&interface, true).await;
++
++        crate::test_time::set(85);
++
++        let (cert, _) = super::get_credential(&engine, "cert-1", "key-1")
++            .await
++            .unwrap();
++        assert_eq!(digest, calculate_digest(&cert[0]));
++
++        let stored_digest = {
++            let interface = interface.lock().await;
++
++            calculate_digest(&interface.certs.get("cert-1").unwrap()[0])
++        };
++        assert_ne!(digest, stored_digest);
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_eq!(digest, credential.digest);
++            assert_eq!(Some(&stored_digest), credential.pending_digest.as_ref());
++            engine.credentials.push(credential);
++        }
++
++        test_interface::set_write_err(&interface, None).await;
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(84)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_ne!(stored_digest, credential.digest);
++            assert!(engine.credentials.is_empty());
++        }
++    }
++
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn engine_get_expired_write_err_after_store() {
++        crate::test_time::reset();
++
++        let interface = test_interface::new();
++        let policy = RenewalPolicy {
++            threshold: Policy::Percentage(80),
++            retry: Policy::Percentage(4),
++        };
++
++        let cert = test_interface::new_cert(&interface, "cert-1", "key-1", "cert-1", 0, 50).await;
++        let digest = calculate_digest(&cert);
++
++        let engine = super::new::<Interface>();
++        super::add_credential(&engine, "cert-1", "key-1", policy, interface.clone())
++            .await
++            .unwrap();
++
++        // Getting the expired cert renews it, and the write fails after it stored the new cert.
++        test_interface::set_write_err(&interface, Some(Error::retryable_error("test"))).await;
++        test_interface::set_write_err_after_store(&interface, true).await;
++
++        crate::test_time::set(55);
++
++        super::get_credential(&engine, "cert-1", "key-1")
++            .await
++            .unwrap_err();
++
++        let stored_digest = {
++            let interface = interface.lock().await;
++
++            calculate_digest(&interface.certs.get("cert-1").unwrap()[0])
++        };
++        assert_ne!(digest, stored_digest);
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_eq!(Time::from(57), credential.next_renewal);
++            assert_eq!(digest, credential.digest);
++            assert_eq!(Some(&stored_digest), credential.pending_digest.as_ref());
++            engine.credentials.push(credential);
++        }
++
++        test_interface::set_write_err(&interface, None).await;
++
++        crate::test_time::set(57);
++
++        {
++            let engine = engine.lock().await;
++            engine.reschedule_tx.send(Time::from(56)).unwrap();
++        }
++
++        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
++
++        {
++            let mut engine = engine.lock().await;
++
++            let credential = engine.credentials.remove("cert-1", "key-1").unwrap();
++            assert_ne!(stored_digest, credential.digest);
++            assert!(engine.credentials.is_empty());
++        }
++    }
++
+     #[tokio::test]
+     #[serial_test::serial]
+     async fn engine_get_ok() {
