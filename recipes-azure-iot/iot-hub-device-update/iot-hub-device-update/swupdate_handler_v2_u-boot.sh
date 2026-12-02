@@ -770,7 +770,7 @@ InstallUpdate() {
                 ret_val=$?
             fi
 
-            [[ $ret_val -ne 0 ]] || echo "${image_file}" > "${install_done_file}" || ret_val=$?
+            [[ $ret_val -ne 0 ]] || readlink -f "${image_file}" > "${install_done_file}" || ret_val=$?
             if [[ $ret_val -eq 0 ]]; then
                 resultCode=600
                 extendedResultCode=0
@@ -829,7 +829,7 @@ ApplyUpdate() {
             # ADUC_ERC_SWUPDATE_HANDLER_INSTALL_FAILURE_IMAGE_FILE_NOT_FOUND (0x202)
             extendedResultCode=$((0x30100202))
             resultDetails="Apply needs --swu-file with the image of the install."
-        elif [[ ! -f "${install_done_file}" ]] || [[ "$(< "${install_done_file}")" != "${image_file}" ]]; then
+        elif [[ ! -f "${install_done_file}" ]] || [[ "$(< "${install_done_file}")" != "$(readlink -f "${image_file}")" ]]; then
             ret_val=1
             make_swupdate_handler_erc 302 extendedResultCode
             resultDetails="No successful install of this image in this boot: run install before apply."
@@ -1032,6 +1032,11 @@ CancelUpdate() {
             resultDetails="Failed to restore omnect_extra_bootargs"
             RestoreBootargs
             ret_val=$?
+        fi
+        # the marker of another user is left behind in /tmp: a later apply would still accept the install
+        if [[ $ret_val -eq 0 ]] && [[ -e "${install_done_file}" ]]; then
+            ret_val=303
+            resultDetails="Cannot remove ${install_done_file}: remove it as its owner or reboot."
         fi
 
         if [[ $ret_val -eq 0 ]]; then
