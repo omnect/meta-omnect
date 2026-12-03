@@ -12,6 +12,10 @@ repos:
       p001:
         repo: "meta-omnect"
         path: "kas/patches/meta-phytec_layerdir.patch"
+  ext/meta-partup:
+    url: "https://github.com/phytec/meta-partup.git"
+    branch: "wrynose"
+    commit: "aa98cd6b2c8216276df838c75b9e6ed36bef9783"
   ext/meta-freescale:
     url: "https://github.com/Freescale/meta-freescale.git"
     branch: "wrynose"
