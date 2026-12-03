@@ -7,7 +7,10 @@ repos:
   ext/meta-phytec:
     url: "https://github.com/phytec/meta-phytec"
     branch: "wrynose"
-    commit: "4885a1b4ad88ae52c6e84582a18f3db130102742"
+    # held back: the next commit (f85f6da6) makes imx-boot do_sign depend on
+    # phytec-dev-ca-native also without secureboot, and no layer we use
+    # provides it.
+    commit: "4bf44551f934e9b38d529d5a5c3a6f46c7dd39e7"
     patches:
       p001:
         repo: "meta-omnect"
