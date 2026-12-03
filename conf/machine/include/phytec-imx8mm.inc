@@ -128,3 +128,4 @@ OMNECT_BOOTLOADER_RECIPE_PATH = "${LAYERDIR_phytec}/recipes-bsp/u-boot/u-boot-ph
 # computed checksum is different to this; set to <oldchecksum> when
 # OMNECT_BOOTLOADER_CHECKSUM_COMPATIBLE:pn-bootloader-versioned is set
 OMNECT_BOOTLOADER_CHECKSUM_EXPECTED:pn-bootloader-versioned = "1590d2144f65d610cf052c4b88605fb2bf36ba077abb7d5bc876523bd6aa6220"
+OMNECT_BOOTLOADER_CHECKSUM_COMPATIBLE:pn-bootloader-versioned = "0eb0700568fdeea80280cc7321e06d0667c49db9b40941a1654322a6168a328b 1590d2144f65d610cf052c4b88605fb2bf36ba077abb7d5bc876523bd6aa6220"

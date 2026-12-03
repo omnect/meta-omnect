@@ -7,7 +7,7 @@ repos:
   ext/meta-raspberrypi:
     url: "https://github.com/agherzan/meta-raspberrypi.git"
     branch: "wrynose"
-    commit: "919588393f41b48cb6c5d832aa35e58a19b6762d"
+    commit: "39feb5cd54a513e7864fe4e096bbdb4073e78b05"
     patches:
       p001:
         repo: "meta-omnect"
