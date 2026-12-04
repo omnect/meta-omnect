@@ -6,8 +6,8 @@ repos:
   ext/bitbake:
     url: "https://git.openembedded.org/bitbake"
     branch: "2.18"
-    # tag yocto-6.0.4
-    commit: "51fd94a67fa17650a9ff623492005972bbc7d26f"
+    # tag yocto-6.0.5
+    commit: "6e260eb6ab1631607ea414d9ff8ede1155faa5d9"
     layers:
       .: 0
     patches:
@@ -17,8 +17,8 @@ repos:
   ext/_openembedded-core: #_ prefixed because of layer order with same prio e.g. meta-openembedded
     url: "https://git.openembedded.org/openembedded-core"
     branch: "wrynose"
-    # wrynose past tag yocto-6.0.4, for the ca-certificates eMudhra CA distrust
-    commit: "bb14ef50f1af8c96282e0533c53535deadda7365"
+    # tag yocto-6.0.5
+    commit: "16a03ed6c2db2fa1d7edac4f288a74958a00eb9f"
     layers:
       meta:
     patches:
@@ -27,4 +27,4 @@ repos:
         # generated: cat kas/patches/oe_*.patch, see kas/patches/README.md
         path: "kas/patches/oe.patch"
 env:
-  OE_VERSION: "6.0.4"
+  OE_VERSION: "6.0.5"
