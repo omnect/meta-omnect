@@ -770,8 +770,11 @@ InstallUpdate() {
                 ret_val=$?
             fi
 
-            [[ $ret_val -ne 0 ]] || readlink -f "${image_file}" > "${install_done_file}" || ret_val=$?
-            if [[ $ret_val -eq 0 ]]; then
+            if [[ $ret_val -eq 0 ]] && ! readlink -f "${image_file}" > "${install_done_file}"; then
+                resultCode=0
+                make_swupdate_handler_erc 304 extendedResultCode
+                resultDetails="Cannot write ${install_done_file}."
+            elif [[ $ret_val -eq 0 ]]; then
                 resultCode=600
                 extendedResultCode=0
                 resultDetails=""
