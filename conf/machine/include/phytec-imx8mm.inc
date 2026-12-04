@@ -73,6 +73,10 @@ BBMASK:append = " \
 # CONFIG_OPENGL guard, so nativesdk-qemu fails to compile for meta-toolchain.
 BBMASK:append = " meta-imx/meta-imx-bsp/recipes-devtools/qemu/"
 
+# oe-core already applies the eMudhra distrust patch of ca-certificates; the
+# meta-imx-bsp backport adds the same file to SRC_URI a second time.
+BBMASK:append = " meta-imx/meta-imx-bsp/recipes-support/ca-certificates/"
+
 # meta-phytec pins QEMUVERSION to "8.2%", which no longer resolves and thereby
 # defeats meta-imx's pin to oecore's qemu; with the fork masked above there is
 # only one qemu left to choose, so drop the dangling preferred-version pins.
@@ -127,5 +131,4 @@ OMNECT_BOOTLOADER_RECIPE_PATH = "${LAYERDIR_phytec}/recipes-bsp/u-boot/u-boot-ph
 # OMNECT_BOOTLOADER_CHECKSUM_EXPTECTED:pn-bootloader-versioned - build will fail, if the
 # computed checksum is different to this; set to <oldchecksum> when
 # OMNECT_BOOTLOADER_CHECKSUM_COMPATIBLE:pn-bootloader-versioned is set
-OMNECT_BOOTLOADER_CHECKSUM_EXPECTED:pn-bootloader-versioned = "1590d2144f65d610cf052c4b88605fb2bf36ba077abb7d5bc876523bd6aa6220"
-OMNECT_BOOTLOADER_CHECKSUM_COMPATIBLE:pn-bootloader-versioned = "0eb0700568fdeea80280cc7321e06d0667c49db9b40941a1654322a6168a328b 1590d2144f65d610cf052c4b88605fb2bf36ba077abb7d5bc876523bd6aa6220"
+OMNECT_BOOTLOADER_CHECKSUM_EXPECTED:pn-bootloader-versioned = "9cde30ce0ce9f0f96f06638871ed874f060c27365fbc64696c8eefbb33be7362"
