@@ -6,9 +6,9 @@ inherit cargo
 # DEFAULT_PREFERENCE = "-1"
 
 # how to get omnect-device-service could be as easy as but default to a git checkout:
-# SRC_URI += "crate://crates.io/omnect-device-service/0.46.12"
+# SRC_URI += "crate://crates.io/omnect-device-service/0.46.14"
 SRC_URI += "git://github.com/omnect/omnect-device-service.git;protocol=https;nobranch=1;branch=main"
-SRCREV = "3f2ae36b21819d2dd3371685eb26dbd0e5b96b26"
+SRCREV = "88810bbb76ae4d134503f91e63e6a7e7699fb42b"
 S = "${WORKDIR}/git"
 CARGO_SRC_DIR = ""
 
