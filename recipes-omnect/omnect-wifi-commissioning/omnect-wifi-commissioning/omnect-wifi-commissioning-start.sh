@@ -26,16 +26,25 @@ fi
 # Operator override: WCS_DISABLE_BLE in the wcs env file forces the BLE transport
 # off at runtime, even when device_caps enables bluetooth. Lets one image ship BLE
 # support but keep it off per device, without a rebuild. Parsed, not sourced, so a
-# malformed env file cannot break boot.
+# malformed env file cannot break boot, and a line with invalid UTF-8 elsewhere
+# in the file (systemd then skips the whole file) does not hide the switch.
+# Handles the usual EnvironmentFile= forms: CR as line end, trailing whitespace
+# and one pair of quotes around the value.
 ble_disabled=no
 if [ -r "$WCS_ENV" ]; then
-    val=$(sed -n 's/^[[:space:]]*WCS_DISABLE_BLE[[:space:]]*=[[:space:]]*//p' "$WCS_ENV" | tail -n1)
-    val=${val%\"}; val=${val#\"}
+    val=$(tr '\r' '\n' < "$WCS_ENV" \
+        | sed -n 's/^[[:space:]]*WCS_DISABLE_BLE[[:space:]]*=[[:space:]]*//p' \
+        | tail -n1 | sed 's/[[:space:]]*$//')
     case "$val" in
+        \"*\"|\'*\') val=${val#?}; val=${val%?} ;;
+    esac
+    # An unknown value disables BLE: someone set the switch, and BLE off is the safe side.
+    case "$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')" in
         1|true|yes|on) ble_disabled=yes ;;
         ''|0|false|no|off) ;;
         *)
-            log_warn "unrecognized WCS_DISABLE_BLE value \"$val\" in $WCS_ENV, BLE not disabled"
+            log_warn "unrecognized WCS_DISABLE_BLE value \"$val\" in $WCS_ENV, BLE disabled"
+            ble_disabled=yes
             ;;
     esac
 fi
