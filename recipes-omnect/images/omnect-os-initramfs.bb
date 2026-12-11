@@ -91,6 +91,10 @@ add_fsck_vfat_support() {
     fi
 }
 
+# After add_fsck_vfat_support, so the check sees the final fsck helper links.
+inherit omnect_os_init_features
+IMAGE_PREPROCESS_COMMAND:append = " omnect_os_init_check_runtime_deps;"
+
 inherit ${@bb.utils.contains('DISTRO_FEATURES', 'flash-mode-2', 'omnect_user', '', d)}
 inherit ${@bb.utils.contains('DISTRO_FEATURES', 'efi-secure-boot', 'user-key-store', '', d)}
 inherit omnect-initramfs-sign
