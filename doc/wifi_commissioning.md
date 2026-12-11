@@ -105,10 +105,14 @@ Set `WCS_DISABLE_BLE` in `/etc/omnect/wifi-commissioning-service.env`:
 WCS_DISABLE_BLE=1
 ```
 
-The oneshot reads this at boot. When it is truthy (`1`, `true`, `yes`, `on`), wcs
-starts without `--enable-ble` even though `device_caps.bluetooth` is `"yes"`. wcs
-still serves its Unix-socket API, and wifi commissioning over the socket is
-unaffected. This is a per-device runtime switch and needs no rebuild.
+The oneshot reads this at boot. Unless the value is empty, `0`, `false`, `no` or
+`off` (case does not matter), wcs starts without `--enable-ble` even though
+`device_caps.bluetooth` is `"yes"`. A value other than `1`, `true`, `yes` or `on`
+also disables BLE, with a warning in the journal. The file uses the systemd
+`EnvironmentFile=` syntax: quotes around the value and CRLF line endings are fine,
+but a `#` after the value is not a comment. wcs still serves its Unix-socket API,
+and wifi commissioning over the socket is unaffected. This is a per-device runtime
+switch and needs no rebuild.
 
 ## Per device class
 
