@@ -3,7 +3,8 @@
 #
 #  omnect-os-init builds with OMNECT_OS_INIT_FEATURES. The initramfs image
 #  runs omnect_os_init_check_runtime_deps, so a build fails when a tool the
-#  init calls for these features is missing from the image.
+#  init calls for these features is missing from the image. A layer adds
+#  features to OMNECT_OS_INIT_FEATURES, so the check sees them too.
 #
 
 OMNECT_PART_TABLE ??= "gpt"
@@ -49,7 +50,7 @@ OMNECT_OS_INIT_RUNTIME_DEPS = "\
     factory-reset:/sbin/mkfs.ext4 \
     factory-reset:/sbin/tune2fs \
     factory-reset:/bin/sync \
-    resize-data:/sbin/sgdisk \
+    resize-data+gpt:/sbin/sgdisk \
     resize-data:/sbin/parted \
     resize-data:/sbin/resize2fs \
     resize-data:/bin/sync \
@@ -74,7 +75,7 @@ OMNECT_OS_INIT_RUNTIME_DEPS = "\
 
 # Returns the host path that path in rootfs points to, or None when a part of
 # it is missing, a link is broken or links loop. An absolute link target is
-# resolved inside rootfs; os.path.realpath would follow it on the build host.
+# resolved inside rootfs.
 def omnect_os_init_resolve(rootfs, path):
     import os
 
@@ -122,6 +123,8 @@ python omnect_os_init_check_runtime_deps() {
     checked = set()
     errors = []
     for entry in d.getVar('OMNECT_OS_INIT_RUNTIME_DEPS').split():
+        if ':' not in entry:
+            bb.fatal(f"OMNECT_OS_INIT_RUNTIME_DEPS: entry without condition: {entry}")
         condition, path = entry.split(':', 1)
         if path in checked or not omnect_os_init_condition_met(condition, features):
             continue
