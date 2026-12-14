@@ -186,6 +186,17 @@ fakeroot adu_shell_cap() {
     ${STAGING_DIR_NATIVE}/usr/sbin/setcap cap_sys_boot+ep ${IMAGE_ROOTFS}${bindir}/adu-shell
 }
 
+# the version file of swupdate; written here and not by the swupdate recipe,
+# because SOFTWARE_VERSION has the build number and would change the swupdate
+# package with every build
+ROOTFS_POSTPROCESS_COMMAND:append = " omnect_sw_versions;"
+omnect_sw_versions() {
+    if [ -z "${SOFTWARE_NAME}" ] || [ -z "${SOFTWARE_VERSION}" ]; then
+        bbfatal "SOFTWARE_NAME or SOFTWARE_VERSION not set"
+    fi
+    echo "${SOFTWARE_NAME} ${SOFTWARE_VERSION}" >${IMAGE_ROOTFS}${sysconfdir}/sw-versions
+}
+
 # systemd getty terminals get enabled after do_rootfs and/or at runtime if not explicitly masked;
 # for a release image we explicitly disable them by masking
 IMAGE_PREPROCESS_COMMAND:append = "${@bb.utils.contains('OMNECT_RELEASE_IMAGE', '1', 'disable_getty;', '', d)}"
