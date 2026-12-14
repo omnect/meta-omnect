@@ -91,9 +91,72 @@ add_fsck_vfat_support() {
     fi
 }
 
-# After add_fsck_vfat_support, so the check sees the final fsck helper links.
-inherit omnect_os_init_features
-IMAGE_PREPROCESS_COMMAND:append = " omnect_os_init_check_runtime_deps;"
+# omnect-os-init installs the list of tools and files it needs for the
+# features it was built with. The check runs after add_fsck_vfat_support, so
+# it sees the final fsck helper links.
+IMAGE_PREPROCESS_COMMAND:append = " check_init_runtime_deps;"
+
+# Returns the host path that path in rootfs points to, or None when a part of
+# it is missing, a link is broken or links loop. An absolute link target is
+# resolved inside rootfs.
+def resolve_in_rootfs(rootfs, path):
+    import os
+
+    parts = [p for p in path.split('/') if p]
+    resolved = []
+    links = 0
+    while parts:
+        part = parts.pop(0)
+        if part == '.':
+            continue
+        if part == '..':
+            if resolved:
+                resolved.pop()
+            continue
+        host = os.path.join(rootfs, *resolved, part)
+        if os.path.islink(host):
+            links += 1
+            if links > 40:
+                return None
+            target = os.readlink(host)
+            if target.startswith('/'):
+                resolved = []
+            parts = [p for p in target.split('/') if p] + parts
+            continue
+        if not os.path.exists(host):
+            return None
+        resolved.append(part)
+    return os.path.join(rootfs, *resolved)
+
+python check_init_runtime_deps() {
+    import os
+    import stat
+
+    rootfs = d.getVar('IMAGE_ROOTFS')
+    deps = os.path.join(rootfs, d.getVar('datadir').lstrip('/'), 'omnect-os-init', 'runtime-deps')
+    if not os.path.isfile(deps):
+        bb.fatal(f"omnect-os-init did not install {deps}")
+
+    errors = []
+    with open(deps) as f:
+        for line in f:
+            kind, path = line.split()
+            target = resolve_in_rootfs(rootfs, path)
+            if target is None:
+                errors.append(f"{path}: missing or broken link")
+                continue
+            mode = os.stat(target).st_mode
+            if kind == 'dir':
+                if not stat.S_ISDIR(mode):
+                    errors.append(f"{path}: not a directory")
+            elif not stat.S_ISREG(mode):
+                errors.append(f"{path}: not a regular file")
+            elif kind == 'exec' and not mode & 0o111:
+                errors.append(f"{path}: not executable")
+
+    if errors:
+        bb.fatal("omnect-os-init needs these files in the initramfs:\n  " + "\n  ".join(errors))
+}
 
 inherit ${@bb.utils.contains('DISTRO_FEATURES', 'flash-mode-2', 'omnect_user', '', d)}
 inherit ${@bb.utils.contains('DISTRO_FEATURES', 'efi-secure-boot', 'user-key-store', '', d)}

@@ -6,9 +6,9 @@ inherit cargo
 # DEFAULT_PREFERENCE = "-1"
 
 # how to get omnect-os-init could be as easy as but default to a git checkout:
-# SRC_URI += "crate://crates.io/omnect-os-init/0.1.3"
+# SRC_URI += "crate://crates.io/omnect-os-init/0.1.4"
 SRC_URI += "git://github.com/omnect/omnect-os-init.git;protocol=https;nobranch=1;branch=main"
-SRCREV = "671c99ae20aeca15172fc033a7325ce8981ac753"
+SRCREV = "099a4e389a54e85121a2d45071d1e4d7ff88406d"
 S = "${WORKDIR}/git"
 CARGO_SRC_DIR = ""
 
@@ -45,7 +45,7 @@ SRC_URI += " \
     crate://crates.io/serde/1.0.229 \
     crate://crates.io/serde_core/1.0.229 \
     crate://crates.io/serde_derive/1.0.229 \
-    crate://crates.io/serde_json/1.0.154 \
+    crate://crates.io/serde_json/1.0.157 \
     crate://crates.io/sha2/0.11.2 \
     crate://crates.io/syn/3.0.10 \
     crate://crates.io/tempfile/3.27.0 \
@@ -89,7 +89,7 @@ SRC_URI[rustix-1.1.6.sha256sum] = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0
 SRC_URI[serde-1.0.229.sha256sum] = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 SRC_URI[serde_core-1.0.229.sha256sum] = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
 SRC_URI[serde_derive-1.0.229.sha256sum] = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
-SRC_URI[serde_json-1.0.154.sha256sum] = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+SRC_URI[serde_json-1.0.157.sha256sum] = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 SRC_URI[sha2-0.11.2.sha256sum] = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
 SRC_URI[syn-3.0.10.sha256sum] = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 SRC_URI[tempfile-3.27.0.sha256sum] = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
