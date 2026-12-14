@@ -8,7 +8,7 @@ inherit cargo
 # how to get omnect-os-init could be as easy as but default to a git checkout:
 # SRC_URI += "crate://crates.io/omnect-os-init/0.1.4"
 SRC_URI += "git://github.com/omnect/omnect-os-init.git;protocol=https;nobranch=1;branch=main"
-SRCREV = "099a4e389a54e85121a2d45071d1e4d7ff88406d"
+SRCREV = "9a70a255e8e248e361cb81b4cbd811ecd7b2f1c7"
 S = "${WORKDIR}/git"
 CARGO_SRC_DIR = ""
 
