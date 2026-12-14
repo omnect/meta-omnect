@@ -21,11 +21,8 @@ do_compile:append() {
 do_install:append() {
   if [ -z "${HW_REV}" ];then bberror "HW_REV not set" ;exit 1; fi
   if [ -z "${MACHINE}" ];then bberror "MACHINE not set";exit 1; fi
-  if [ -z "${SOFTWARE_NAME}" ];then bberror "SOFTWARE_NAME not set"; exit 1; fi
-  if [ -z "${SOFTWARE_VERSION}" ];then bberror "SOFTWARE_VERSION not set"; exit 1; fi
 
   echo "${MACHINE} ${HW_REV}" >> ${D}/${sysconfdir}/hwrevision
-  echo "${SOFTWARE_NAME} ${SOFTWARE_VERSION}" >> ${D}/${sysconfdir}/sw-versions
 
   sed -i 's/^\[Socket\]/\[Socket\]\nSocketUser=adu\nSocketGroup=adu/' ${D}${systemd_system_unitdir}/swupdate.socket
 
@@ -40,7 +37,6 @@ do_install:append() {
 FILES:${PN} += " \
     ${datadir}/swupdate/public.pem \
     ${sysconfdir}/hwrevision \
-    ${sysconfdir}/sw-versions \
 "
 
 USERADD_PACKAGES = "${PN}"
