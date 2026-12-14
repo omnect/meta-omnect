@@ -189,7 +189,7 @@ fakeroot adu_shell_cap() {
 # the version file of swupdate; written here and not by the swupdate recipe,
 # because SOFTWARE_VERSION has the build number and would change the swupdate
 # package with every build
-ROOTFS_POSTPROCESS_COMMAND:append = " omnect_sw_versions;"
+ROOTFS_POSTPROCESS_COMMAND:append = " omnect_sw_versions"
 omnect_sw_versions() {
     if [ -z "${SOFTWARE_NAME}" ] || [ -z "${SOFTWARE_VERSION}" ]; then
         bbfatal "SOFTWARE_NAME or SOFTWARE_VERSION not set"
