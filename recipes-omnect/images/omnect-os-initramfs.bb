@@ -94,7 +94,7 @@ add_fsck_vfat_support() {
 # omnect-os-init installs the list of tools and files it needs for the
 # features it was built with. The check runs after add_fsck_vfat_support, so
 # it sees the final fsck helper links.
-IMAGE_PREPROCESS_COMMAND:append = " check_init_runtime_deps;"
+IMAGE_PREPROCESS_COMMAND:append = " check_init_runtime_deps"
 
 # Returns the host path that path in rootfs points to, or None when a part of
 # it is missing, a link is broken or links loop. An absolute link target is
