@@ -39,9 +39,14 @@ export BOOTLOADER_SEEK
 # Read by build.rs for flash mode 2.
 export OMNECT_USER_ID
 
+# build.rs writes the tools and files the init needs for its features here.
+# The initramfs image checks its content against the installed copy.
+export OMNECT_OS_INIT_RUNTIME_DEPS_OUT = "${WORKDIR}/runtime-deps"
+
 do_install:append() {
     mv ${D}${bindir}/omnect-os-init ${D}/init
-    rmdir ${D}${bindir} ${D}${exec_prefix}
+    rmdir ${D}${bindir}
+    install -m 0644 -D ${OMNECT_OS_INIT_RUNTIME_DEPS_OUT} ${D}${datadir}/omnect-os-init/runtime-deps
 
     if [ -n "${OMNECT_EARLY_MODULES}" ]; then
         install -d ${D}${sysconfdir}/omnect/early-modules.d
