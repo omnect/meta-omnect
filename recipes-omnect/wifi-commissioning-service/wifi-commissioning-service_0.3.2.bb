@@ -6,9 +6,9 @@ inherit cargo
 # DEFAULT_PREFERENCE = "-1"
 
 # how to get wifi-commissioning-service could be as easy as but default to a git checkout:
-# SRC_URI += "crate://crates.io/wifi-commissioning-service/0.3.0"
+# SRC_URI += "crate://crates.io/wifi-commissioning-service/0.3.2"
 SRC_URI += "git://github.com/omnect/wifi-commissioning-service.git;protocol=https;nobranch=1;branch=main"
-SRCREV = "f9645093974065acab7ffcb5268b63256159118f"
+SRCREV = "38d7ef88e42a4ef70746d5afed501ef93610790b"
 S = "${WORKDIR}/git"
 CARGO_SRC_DIR = ""
 
